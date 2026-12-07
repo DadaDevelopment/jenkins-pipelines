@@ -99,14 +99,17 @@ String _buildYaml(String agentName, Map cfg) {
     def dockerCli  = cfg.get('dockerCliImage', 'docker:24-cli') as String
     def dockerDind = cfg.get('dockerDindImage', 'docker:24-dind') as String
     def storage = _storageProfile(profile, withDocker)
+    def imageBuilder = (cfg.get('imageBuilder', 'dind') as String).toLowerCase()
+    boolean buildkit = withDocker && imageBuilder == 'buildkit'
 
+    if (!(imageBuilder in ['dind', 'buildkit'])) error("kubePodTemplate: imageBuilder '${imageBuilder}' is not dind|buildkit")
     if (!builderImg) error('kubePodTemplate: builderImage is required')
 
     def cacheVols   = _cacheVolumes(profile, cfg)
-    def dockerVols  = withDocker ? "\n${_dockerVolumes(storage.dockerGraphStorageSizeLimit)}" : ''
+    def dockerVols  = !withDocker ? '' : "\n${buildkit ? _buildkitVolumes(storage.dockerGraphStorageSizeLimit) : _dockerVolumes(storage.dockerGraphStorageSizeLimit)}"
     def builderEnv  = _builderEnv(profile)
     def builderMnts = _builderMounts(profile, cfg)
-    def dockerCtrs  = withDocker ? "\n\n${_dockerContainers(dockerCli, dockerDind, storage)}" : ''
+    def dockerCtrs  = !withDocker ? '' : "\n\n${buildkit ? _buildkitContainers(dockerCli, storage) : _dockerContainers(dockerCli, dockerDind, storage)}"
 
     """\
 apiVersion: v1
@@ -526,6 +529,62 @@ String _builderMounts(String profile, Map cfg = [:]) {
 }
 
 // ── Docker sidecar containers (shared between js and python) ──────────────────
+
+String _buildkitVolumes(String sizeLimit) {
+    """\
+    - name: buildkit-state
+      emptyDir:
+        sizeLimit: ${sizeLimit}"""
+}
+
+/**
+ * Image build without a docker daemon: the CLI container drives a pod-local buildkitd
+ * through the buildx remote driver (dockerBuildxPush buildkitAddr tcp://127.0.0.1:1234).
+ * Requests about 160Mi where the dind pair requests about 1.1Gi.
+ */
+String _buildkitContainers(String dockerCli, Map storage) {
+    """\
+    - name: docker
+      image: ${dockerCli}
+      command: ['sh', '-c', 'cat']
+      tty: true
+      workingDir: /home/jenkins/agent
+      env:
+        - name: HOME
+          value: /tmp
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "32Mi"
+          ephemeral-storage: "${storage.dockerEphemeralRequest}"
+        limits:
+          cpu: "500m"
+          memory: "512Mi"
+          ephemeral-storage: "${storage.dockerEphemeralLimit}"
+      volumeMounts:
+        - name: workspace-volume
+          mountPath: /home/jenkins/agent
+        - name: tools-volume
+          mountPath: /tools
+
+    - name: buildkitd
+      image: moby/buildkit:buildx-stable-1
+      args: ['--addr', 'tcp://127.0.0.1:1234']
+      securityContext:
+        privileged: true
+      resources:
+        requests:
+          cpu: "100m"
+          memory: "128Mi"
+          ephemeral-storage: "${storage.dindEphemeralRequest}"
+        limits:
+          cpu: "2000m"
+          memory: "3Gi"
+          ephemeral-storage: "${storage.dindEphemeralLimit}"
+      volumeMounts:
+        - name: buildkit-state
+          mountPath: /var/lib/buildkit"""
+}
 
 String _dockerContainers(String dockerCli, String dockerDind, Map storage) {
     """\

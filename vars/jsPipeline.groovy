@@ -40,11 +40,13 @@ def call(Map config) {
     def VALUES_PATH_OVERRIDE = ((config.get('valuesPath', '') ?: '') as String).trim()
     def DOCKERFILE_OVERRIDE = ((config.get('dockerfile', 'Dockerfile') ?: 'Dockerfile') as String).trim()
     def DOCKER_CONTEXT = ((config.get('dockerContext', '.') ?: '.') as String).trim()
+    def IMAGE_BUILDER = ((config.get('imageBuilder', 'dind') ?: 'dind') as String).trim().toLowerCase()
 
     kubePodTemplate(
             builderProfile: 'node',
             builderImage: BUILDER_IMAGE,
             withDocker: true,
+            imageBuilder: IMAGE_BUILDER,
     ) {
 
             def runStage = { String stageName, Closure body ->
@@ -323,7 +325,8 @@ def call(Map config) {
                                     image: image,
                                     cacheRef: cacheRef,
                                     dockerfile: dockerfile,
-                                    context: DOCKER_CONTEXT
+                                    context: DOCKER_CONTEXT,
+                                    buildkitAddr: IMAGE_BUILDER == 'buildkit' ? 'tcp://127.0.0.1:1234' : ''
                             )
 
                             def repoUrl = 'https://github.com/DadaDevelopment/dada-argo.git'
