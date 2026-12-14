@@ -32,7 +32,22 @@ def call(Map config) {
             dockerCliImage: 'docker:24-cli'
     ) {
 
-            stage('Checkout') {
+            // Failure reason, log excerpt and surefire/failsafe results on the GitHub commit (vars/ciReport.groovy).
+            def report = ciReport.start(project: PROJECT_NAME, junit: '**/target/surefire-reports/*.xml,**/target/failsafe-reports/*.xml')
+            def caught = null
+            def currentStageName = 'bootstrap'
+
+            def runStage = { String stageName, Closure body ->
+                currentStageName = stageName
+                ciReport.track(report, stageName) {
+                    stage(stageName) {
+                        body()
+                    }
+                }
+            }
+
+            try {
+            runStage('Checkout') {
                 checkout scm
                 commitAuthor = sh(script: "git log -1 --pretty=format:'%an'", returnStdout: true).trim()
                 commitMessage = sh(script: "git log -1 --pretty=format:'%s'", returnStdout: true).trim()
@@ -40,11 +55,11 @@ def call(Map config) {
 
             container('builder') {
                 if (!isPR() && env.BRANCH_NAME == 'develop') {
-                    stage('Build && Test') {
+                    runStage('Build && Test') {
                         mvn("clean install verify -Dmaven.repo.local=/root/.m2/repository/ -ntp -U")
                     }
                 } else {
-                    stage('Build && Test') {
+                    runStage('Build && Test') {
                         mvn("clean install -Dmaven.repo.local=/root/.m2/repository/ -ntp -U")
                     }
                 }
@@ -52,7 +67,7 @@ def call(Map config) {
                 if (!isPR() && (env.BRANCH_NAME == 'develop' || env.BRANCH_NAME == 'master')) {
                     def buildPath = SUBMODULE ? " -pl ${SUBMODULE}" : ""
 
-                    stage('Docker Deploy && Deploy to ArgoCD') {
+                    runStage('Docker Deploy && Deploy to ArgoCD') {
                         def values
                         def repoUrl
                         def branch
@@ -94,5 +109,17 @@ def call(Map config) {
                     }
                 }
     }
+            } catch (err) {
+                caught = err
+                throw err
+            } finally {
+                ciReport.finish(
+                        report: report,
+                        error: caught,
+                        failedStage: currentStageName,
+                        commitAuthor: commitAuthor,
+                        commitMessage: commitMessage,
+                )
+            }
 }
 }

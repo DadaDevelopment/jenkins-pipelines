@@ -44,10 +44,16 @@ def call(Map config) {
     ) {
 
             withEnv(["PATH=${env.HOME}/.local/bin:${env.PATH}"]) {
+                // Failure reason, log excerpt and pytest results on the GitHub commit (vars/ciReport.groovy).
+                def report = ciReport.start(project: PROJECT_NAME, junit: 'test-results.xml')
+                def caught = null
+
                 def runStage = { String stageName, Closure body ->
                     currentStageName = stageName
-                    stage(stageName) {
-                        body()
+                    ciReport.track(report, stageName) {
+                        stage(stageName) {
+                            body()
+                        }
                     }
                 }
 
@@ -191,11 +197,7 @@ def call(Map config) {
                                     fi
                                 '''
                             }
-
-
-                            if (fileExists('test-results.xml')) {
-                                junit testResults: 'test-results.xml', skipPublishingChecks: true
-                            }
+                            // test-results.xml is recorded by ciReport.finish, also when pytest fails.
 
                             if (!isPR() && env.BRANCH_NAME == 'develop') {
                                 def scannerHome = tool 'SonarScanner'
@@ -344,6 +346,7 @@ def call(Map config) {
                         }
                     }
                 } catch (err) {
+                    caught = err
                     currentBuild.result = 'FAILURE'
                     _maybeSendCiFailureWebhook(
                             projectName: PROJECT_NAME,
@@ -361,6 +364,14 @@ def call(Map config) {
                             commitSha: _safeGitValue("git rev-parse HEAD"),
                     )
                     throw err
+                } finally {
+                    ciReport.finish(
+                            report: report,
+                            error: caught,
+                            failedStage: currentStageName,
+                            commitAuthor: commitAuthor,
+                            commitMessage: commitMessage,
+                    )
                 }
     }
 }

@@ -19,7 +19,7 @@
 - Avoid hardcoded credentials or URLs; use Jenkins credentials IDs and tools (`pip-nexus-settings`, `uv-nexus-settings`, `SonarScanner`, Argo git SSH URL) already referenced in scripts.
 
 ## Testing Guidelines
-- The repository currently has no automated tests; when adding logic, favor JenkinsPipelineUnit/Spock tests under `test/` to validate stages and environment guards.
+- Tests are headless Groovy scripts under `test/`, run one by one: `java -cp "groovy.jar:groovy-json.jar:src:test/stubs" groovy.ui.GroovyMain test/<Name>Test.groovy` (or `groovy -cp src:test/stubs test/<Name>Test.groovy`). `test/stubs/` holds compile-time stand-ins for Jenkins classes (`@NonCPS`, `AbortException`, `FlowInterruptedException`). When adding logic, keep pure helpers in `src/` and test them there; mock steps through a `Binding`, as `test/CiReportStepTest.groovy` does.
 - Keep test names descriptive (`shouldDoX_whenY`) and ensure any added tests run headless with mocked Jenkins steps.
 - In pipelines, keep run-time test discovery (e.g., pytest) behind existence checks as in `pythonPipeline`.
 
