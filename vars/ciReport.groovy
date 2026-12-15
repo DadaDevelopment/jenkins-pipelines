@@ -15,6 +15,8 @@ import java.time.Duration
  *   def report = ciReport.start(project: PROJECT_NAME, junit: 'test-results/**' + '/*.xml')
  *   ciReport.track(report, 'Build') { stage('Build') { ... } }
  *   ...
+ *   ciReport.recordTests(report)   // after the tests, before a stage that wipes the workspace
+ *   ...
  *   finally { ciReport.finish(report: report, error: caught, failedStage: currentStageName) }
  *
  * finish() records JUnit XML (when the pipeline names a pattern), then puts the
@@ -86,7 +88,9 @@ def finish(Map args) {
     }
     try {
         String result = _resultOf(args.error)
-        _recordJunit(report)
+        if (!report.testsRecorded) {
+            _recordJunit(report)
+        }
 
         Map data = [
                 result       : result,
@@ -150,6 +154,21 @@ def finish(Map args) {
         // Throwable: a missing step (publishChecks without checks-api) is a NoSuchMethodError
         echo "ci report skipped: ${e}"
     }
+}
+
+/**
+ * Records the JUnit XML now instead of in finish(). Call it after the test
+ * stage when a later stage wipes the workspace (maven-lib doDeploy and
+ * deployToArgo run cleanWs(), which left finish() with "No test report files
+ * were found" on every deploy build). Recording twice would count tests twice,
+ * so finish() skips it afterwards.
+ */
+def recordTests(Map report) {
+    if (report == null || report.testsRecorded) {
+        return
+    }
+    _recordJunit(report)
+    report.testsRecorded = true
 }
 
 // ── internals ────────────────────────────────────────────────────────────────

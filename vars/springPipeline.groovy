@@ -64,6 +64,9 @@ def call(Map config) {
                     }
                 }
 
+                // maven-lib doDeploy/deployToArgo run cleanWs(): record the JUnit XML before it goes.
+                ciReport.recordTests(report)
+
                 if (!isPR() && (env.BRANCH_NAME == 'develop' || env.BRANCH_NAME == 'master')) {
                     def buildPath = SUBMODULE ? " -pl ${SUBMODULE}" : ""
 

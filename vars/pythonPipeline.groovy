@@ -261,6 +261,9 @@ def call(Map config) {
                         }
                     }
 
+                    // maven-lib doDeploy/deployToArgo run cleanWs(): record the JUnit XML before it goes.
+                    ciReport.recordTests(report)
+
                     if (!isPR() && deploy_build ) {
                         container('docker') {
                             runStage('Docker Deploy && Deploy to ArgoCD') {

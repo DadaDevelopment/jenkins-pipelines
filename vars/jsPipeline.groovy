@@ -310,6 +310,9 @@ def call(Map config) {
                     }
                 }
 
+                // maven-lib doDeploy/deployToArgo run cleanWs(): record the JUnit XML before it goes.
+                ciReport.recordTests(report)
+
                 if (!isPR() && deploy_build && (env.BRANCH_NAME == 'develop' || env.BRANCH_NAME == 'master')) {
                     container('docker') {
                         runStage('Docker Deploy && Deploy to ArgoCD') {
