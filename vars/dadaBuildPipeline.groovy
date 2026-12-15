@@ -19,13 +19,31 @@ import ru.dada.build.PythonLaunch
 import ru.dada.build.RootDir
 import ru.dada.build.StaticSite
 
+// Builds whose buildkitd needs gigabytes, keyed by "<project_slug>/<app_name>".
+// The default pod asks for 96Mi (p95 160 MiB over 265 builds, see 01074c6), so
+// the scheduler may put it on a node with almost no real free memory. A Flutter
+// web build then drives the NODE into a system OOM: 2026-12-15 01:30 and 01:55
+// UTC autocheck took worker .0.7 NotReady twice (kubelet "System OOM, victim
+// dart:flutter_to"), and the node loss preempted Jenkins and tenant pods.
+// Listed builds request what they use and run as ci-build (1100000, preempts
+// ordinary tenant pods only), so they land on a node that really has the room.
+@groovy.transform.Field
+Map HEAVY_BUILDS = [
+    'al-gl4zkov-yandex-ru/autocheck': [request: '3Gi', limit: '5Gi'],
+]
+
 def call(Map config = [:]) {
+    def heavy = HEAVY_BUILDS["${params.project_slug ?: ''}/${params.app_name ?: ''}".toString()]
+    def agentLabel = heavy ? 'dada-build-agent-heavy' : 'dada-build-agent'
+    def agentPriority = heavy ? 'ci-build' : 'ci-agent'
+    def buildkitRequest = heavy ? heavy.request : '96Mi'
+    def buildkitLimit = heavy ? heavy.limit : '3Gi'
     pipeline {
         agent {
             kubernetes {
                 cloud 'self-managed'
                 defaultContainer 'jnlp'
-                label 'dada-build-agent'
+                label agentLabel
                 showRawYaml false
                 yaml """
 apiVersion: v1
@@ -33,8 +51,9 @@ kind: Pod
 spec:
   # Keep console-triggered builds ahead of ordinary workloads without granting
   # them the right to evict anything.  The PriorityClass has value 100000 and
-  # preemptionPolicy: Never; it is deliberately not `critical`.
-  priorityClassName: ci-agent
+  # preemptionPolicy: Never; it is deliberately not `critical`. HEAVY_BUILDS
+  # entries run as ci-build instead (see above).
+  priorityClassName: ${agentPriority}
   containers:
   # Same digest kubePodTemplate pins and jenkins-warm-cache keeps on every node.
   # Left to the plugin default (a floating -jdk tag) it missed the node cache and
@@ -62,8 +81,8 @@ spec:
     securityContext:
       privileged: true
     resources:
-      requests: {cpu: 50m, memory: 96Mi}
-      limits: {memory: 3Gi}
+      requests: {cpu: 50m, memory: ${buildkitRequest}}
+      limits: {memory: ${buildkitLimit}}
     volumeMounts:
     - name: buildkit-state
       mountPath: /var/lib/buildkit
