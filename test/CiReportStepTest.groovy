@@ -279,6 +279,21 @@ check('publishChecks missing: finish does not throw', finishError == null, finis
 check('publishChecks missing: status already posted', calls.status.size() == 1, calls.status)
 check('publishChecks missing: echoed', calls.echo.any { it.startsWith('ci report skipped') }, calls.echo)
 
+// ── tests recorded before a stage that wipes the workspace ──────────────────
+(step, calls) = load()
+report = step.start(project: 'p', junit: 'test-results.xml')
+step.recordTests(report)
+step.recordTests(report)
+check('recordTests: junit recorded once', calls.junit.size() == 1 && calls.junit[0].testResults == 'test-results.xml', calls.junit)
+step.finish(report: report)
+check('recordTests: finish does not record again', calls.junit.size() == 1, calls.junit)
+check('recordTests: report still posted', calls.status.size() == 1, calls.status)
+(step, calls) = load(junitThrows: true)
+report = step.start(project: 'p', junit: '*.xml')
+step.recordTests(report)
+check('recordTests: junit failure echoed, not thrown', calls.echo.any { it.contains('junit not recorded') }, calls.echo)
+step.recordTests(null)
+
 step.finish([:])
 step.finish(report: null)
 check('finish without a report is a no-op', true)
