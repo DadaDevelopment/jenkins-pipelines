@@ -39,6 +39,10 @@ class CiReport implements Serializable {
     static final int TEST_MESSAGE_MAX = 500
     /** Log tail scanned when the failed stage cannot be located. */
     static final int FALLBACK_LINES = 200
+    /** Hidden marker of the one PR comment that every build of the PR rewrites. */
+    static final String COMMENT_MARKER = '<!-- jenkins-report -->'
+    /** GitHub rejects comment bodies over 65536 characters. */
+    static final int COMMENT_MAX = 60000
 
     static final String ERROR_PATTERN =
             /(?i)(\berror\b|\berr!|\bfailed\b|\bfailures?\b|\bfail\b|exception|traceback|assertion|\bpanic:|\bfatal\b|✗|✖|×|exit code [1-9])/
@@ -354,6 +358,16 @@ class CiReport implements Serializable {
             md << "Полный лог: ${r.buildUrl}console\n"
         }
         return shorten(md.toString(), CHECK_FIELD_MAX)
+    }
+
+    /** PR comment: summary and details of the latest build of the PR. */
+    @NonCPS
+    static String comment(Map r) {
+        String footer = '\n---\n<sub>Отчёт Jenkins. Комментарий обновляется после каждой сборки этого PR.</sub>\n'
+        String details = text(r)
+        String body = summary(r) + (details ? '\n' + details : '')
+        int room = COMMENT_MAX - COMMENT_MARKER.length() - footer.length() - 1
+        return COMMENT_MARKER + '\n' + shorten(body, room) + footer
     }
 
     // ── small helpers ────────────────────────────────────────────────────────

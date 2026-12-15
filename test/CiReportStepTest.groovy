@@ -1,10 +1,12 @@
+import groovy.json.JsonOutput
 import org.jenkinsci.plugins.workflow.steps.FlowInterruptedException
+import ru.dada.ci.CiReport
 
 /**
  * Headless checks for vars/ciReport.groovy with the Jenkins steps mocked:
- * what start/track/finish hand to junit, the GitHub commit status and
- * publishChecks for a green, a red and an aborted build, and that reporting
- * never fails the build. Run with:
+ * what start/track/finish hand to junit, the GitHub commit status, the PR
+ * comment and publishChecks for a green, a red and an aborted build, and that
+ * reporting never fails the build. GitHub is faked at _githubApi. Run with:
  *   groovy -cp src:test/stubs test/CiReportStepTest.groovy
  */
 
@@ -34,16 +36,20 @@ List<String> redLog = [
 
 /** Loads the step with every Jenkins collaborator replaced; returns [step, calls]. */
 def load = { Map opts = [:] ->
-    Map calls = [junit: [], checks: [], echo: [], status: []]
+    Map calls = [junit: [], checks: [], echo: [], status: [], api: [], comments: []]
     def binding = new Binding()
-    binding.setVariable('env', [
+    Map env = [
             JOB_NAME     : 'DAAD/react.profi-ru/PR-24',
             BUILD_NUMBER : '7',
             BUILD_URL    : 'https://jenkins.example/job/DAAD/job/react.profi-ru/job/PR-24/7/',
             CHANGE_ID    : '24',
             CHANGE_TARGET: 'master',
             CHANGE_URL   : 'https://github.com/DadaDevelopment/react.profi-ru/pull/24',
-    ])
+    ]
+    if (opts.branchBuild) {
+        env = [JOB_NAME: 'DAAD/react.profi-ru/master', BUILD_NUMBER: '3', BUILD_URL: 'https://jenkins.example/job/DAAD/job/react.profi-ru/job/master/3/']
+    }
+    binding.setVariable('env', env)
     binding.setVariable('currentBuild', [currentResult: opts.currentResult ?: 'SUCCESS', duration: 206000L])
     binding.setVariable('junit', { Map a ->
         if (opts.junitThrows) {
@@ -66,9 +72,31 @@ def load = { Map opts = [:] ->
     step.metaClass._repoSlug = { -> opts.containsKey('repo') ? opts.repo : 'DadaDevelopment/react.profi-ru' }
     step.metaClass._logTail = { int n -> opts.log ?: [] }
     step.metaClass._testSummary = { -> opts.tests }
-    step.metaClass._postStatus = { String cred, String repo, String sha, String state, String ctx, String desc, String url ->
-        calls.status << [cred: cred, repo: repo, sha: sha, state: state, context: ctx, description: desc, url: url]
-        return opts.statusProblem
+    // Fake GitHub REST: statuses, the PR's comment list (opts.comments), create and update.
+    step.metaClass._githubApi = { String cred, String method, String path, Object payload ->
+        calls.api << [cred: cred, method: method, path: path, payload: payload]
+        def st = path =~ /^\/repos\/(.+)\/statuses\/(.+)$/
+        if (method == 'POST' && st.matches()) {
+            calls.status << [cred: cred, repo: st.group(1), sha: st.group(2), state: payload.state, context: payload.context, description: payload.description, url: payload.target_url]
+            return opts.statusBody ? [code: 403, body: opts.statusBody] : [code: 201, body: '{}']
+        }
+        if (method == 'GET' && path.contains('/comments?')) {
+            if (opts.commentsError) {
+                return [error: opts.commentsError]
+            }
+            int page = (path =~ /page=(\d+)$/)[0][1] as int
+            List all = opts.comments ?: []
+            return [code: 200, body: JsonOutput.toJson(all.drop((page - 1) * 100).take(100))]
+        }
+        if (method == 'POST' && path.endsWith('/comments')) {
+            calls.comments << [op: 'create', cred: cred, path: path, body: payload.body]
+            return [code: 201, body: '{"id": 99}']
+        }
+        if (method == 'PATCH') {
+            calls.comments << [op: 'update', cred: cred, path: path, body: payload.body]
+            return [code: 200, body: '{}']
+        }
+        return [code: 404, body: "unexpected ${method} ${path}"]
     }
     return [step, calls]
 }
@@ -96,6 +124,9 @@ check('green: check run published', calls.checks.size() == 1 && calls.checks[0].
 check('green: check summary has the stage table', calls.checks[0]?.summary?.contains('| Этап |') && calls.checks[0]?.summary?.contains('Checkout'), calls.checks[0]?.summary)
 check('green: no log excerpt on success', !calls.checks[0]?.text?.contains('```'), calls.checks[0]?.text)
 check('green: echo names the status', calls.echo.any { it.contains('jenkins/report -> DadaDevelopment/react.profi-ru@abcdef1234567890') }, calls.echo)
+check('green, no earlier report: no PR comment', calls.comments.isEmpty(), calls.comments)
+check('green, no earlier report: comments were looked up', calls.api.any { it.method == 'GET' && it.path == '/repos/DadaDevelopment/react.profi-ru/issues/24/comments?per_page=100&page=1' }, calls.api)
+check('green, no earlier report: echoed', calls.echo.any { it.contains('PR comment not needed') }, calls.echo)
 
 // ── red build: failing stage, error and log excerpt ──────────────────────────
 (step, calls) = load(log: redLog, tests: null)
@@ -116,6 +147,13 @@ check('red: status names stage and first error', st.description?.startsWith('✗
 check('red: check conclusion FAILURE', calls.checks[0]?.conclusion == 'FAILURE', calls.checks)
 check('red: check text carries the error lines', calls.checks[0]?.text?.contains("error TS2339: Property 'MeetingOverviewOut'"), calls.checks[0]?.text)
 check('red: check text links the console', calls.checks[0]?.text?.contains('PR-24/7/console'), calls.checks[0]?.text)
+check('red: one PR comment created', calls.comments.size() == 1 && calls.comments[0].op == 'create' && calls.comments[0].path == '/repos/DadaDevelopment/react.profi-ru/issues/24/comments', calls.comments)
+def body = (calls.comments[0]?.body ?: '') as String
+check('red comment: marked for later updates', body.startsWith(CiReport.COMMENT_MARKER), body.take(80))
+check('red comment: stage table, error lines and console link', body.contains('| Этап |') && body.contains('Typecheck') && body.contains("error TS2339: Property 'MeetingOverviewOut'") && body.contains('PR-24/7/console'), body)
+check('red comment: says it is the Jenkins report', body.contains('Отчёт Jenkins'), body)
+check('red comment: same credential as the status', calls.comments[0]?.cred == 'gh-token', calls.comments)
+check('red comment: echoed', calls.echo.any { it.contains('PR comment created') }, calls.echo)
 
 // ── red build without log excerpts ───────────────────────────────────────────
 (step, calls) = load(log: redLog)
@@ -147,12 +185,56 @@ check('abort: stage marked ABORTED', report.stages[0]?.result == 'ABORTED', repo
 step.finish(report: report, error: thrown, failedStage: 'Build')
 check('abort: status error', calls.status[0]?.state == 'error', calls.status)
 check('abort: check CANCELED', calls.checks[0]?.conclusion == 'CANCELED', calls.checks)
+check('abort, no earlier report: no PR comment', calls.comments.isEmpty(), calls.comments)
 
 // ── UNSTABLE without an exception ────────────────────────────────────────────
 (step, calls) = load(currentResult: 'UNSTABLE')
 report = step.start(project: 'p')
 step.finish(report: report)
 check('unstable: status failure', calls.status[0]?.state == 'failure', calls.status)
+check('unstable: PR comment created', calls.comments*.op == ['create'], calls.comments)
+
+// ── PR comment: the earlier report is rewritten, wherever it is ──────────────
+List others = (1..149).collect { [id: it, body: "review note ${it}"] }
+others[10] = [id: 511, body: CiReport.COMMENT_MARKER + '\nold red report']
+others[120] = [id: 555, body: CiReport.COMMENT_MARKER + '\nnewer red report']
+(step, calls) = load(comments: others, tests: [total: 3, failed: 0, skipped: 0, failures: []])
+report = step.start(project: 'p')
+step.finish(report: report)
+check('green after red: latest report comment updated', calls.comments.size() == 1 && calls.comments[0].op == 'update' && calls.comments[0].path == '/repos/DadaDevelopment/react.profi-ru/issues/comments/555', calls.comments)
+check('green after red: both comment pages read', calls.api.count { it.method == 'GET' } == 2, calls.api*.path)
+check('green after red: comment turns green', calls.comments[0]?.body?.startsWith(CiReport.COMMENT_MARKER) && calls.comments[0]?.body?.contains('прошла'), calls.comments[0]?.body)
+check('green after red: echoed', calls.echo.any { it.contains('PR comment updated (555)') }, calls.echo)
+
+(step, calls) = load(comments: [[id: 7, body: CiReport.COMMENT_MARKER]])
+report = step.start(project: 'p')
+try {
+    step.track(report, 'Build') { throw new FlowInterruptedException() }
+} catch (ignored) {
+}
+step.finish(report: report, error: new FlowInterruptedException(), failedStage: 'Build')
+check('abort after red: report comment updated', calls.comments*.op == ['update'], calls.comments)
+
+(step, calls) = load()
+report = step.start(project: 'p', prComment: 'always')
+step.finish(report: report)
+check("prComment='always': green build creates the comment", calls.comments*.op == ['create'], calls.comments)
+
+(step, calls) = load(currentResult: 'FAILURE')
+report = step.start(project: 'p', prComment: '')
+step.finish(report: report)
+check("prComment='': no comment and no lookup", calls.comments.isEmpty() && !calls.api.any { it.path.contains('/comments') }, calls.api*.path)
+
+(step, calls) = load(branchBuild: true, currentResult: 'FAILURE')
+report = step.start(project: 'p')
+step.finish(report: report)
+check('branch build: no PR comment calls', !calls.api.any { it.path.contains('/comments') } && calls.status.size() == 1, calls.api*.path)
+
+(step, calls) = load(currentResult: 'FAILURE', commentsError: 'GET /repos/x/issues/24/comments: ConnectException')
+report = step.start(project: 'p')
+step.finish(report: report)
+check('comments unreadable: echoed, nothing posted', calls.comments.isEmpty() && calls.echo.any { it.contains('PR comment not posted, comments not read') }, calls.echo)
+check('comments unreadable: check run still published', calls.checks.size() == 1, calls.checks)
 
 // ── switches and degraded environments ───────────────────────────────────────
 (step, calls) = load()
@@ -175,7 +257,7 @@ step.finish(report: report)
 check('unknown repo: status skipped with a note', calls.status.isEmpty() && calls.echo.any { it.contains('commit status skipped') }, calls.echo)
 check('unknown repo: check run still published', calls.checks.size() == 1, calls.checks)
 
-(step, calls) = load(statusProblem: 'GitHub answered 403 Resource not accessible')
+(step, calls) = load(statusBody: 'Resource not accessible')
 report = step.start(project: 'p')
 step.finish(report: report)
 check('status refused: echoed, not thrown', calls.echo.any { it.contains('commit status not posted: GitHub answered 403') }, calls.echo)

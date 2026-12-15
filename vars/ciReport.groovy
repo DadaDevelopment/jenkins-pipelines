@@ -1,6 +1,13 @@
 import com.cloudbees.groovy.cps.NonCPS
 import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
 import ru.dada.ci.CiReport
+
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.charset.StandardCharsets
+import java.time.Duration
 
 /**
  * Per-build CI report on GitHub, for every pipeline of this library.
@@ -15,6 +22,9 @@ import ru.dada.ci.CiReport
  *  - commit status `jenkins/report`: one line with the failed stage and the
  *    first error, or the test totals on success. Posted with the gh-token
  *    credential the DAAD org folder already uses, so it works today.
+ *  - PR comment (PR builds): one comment per PR with the same report, created
+ *    when a build fails and rewritten by every later build, so a fixed PR shows
+ *    green. Posted with the same credential as the status.
  *  - check run `Jenkins report`: metadata, stage table, error lines and log tail
  *    of the failed stage, failed tests (src/ru/dada/ci/CiReport.groovy). Sent
  *    through the checks-api publishChecks step. GitHub accepts check runs only
@@ -27,6 +37,8 @@ import ru.dada.ci.CiReport
  *   junit               Ant pattern(s) of JUnit XML to record; '' = none
  *   statusContext       commit-status context; '' turns the status off
  *   statusCredentialsId username/password credential with a GitHub token
+ *   prComment           'failure' (default): create on a red build, update on any;
+ *                       'always': create on any build; '' turns the comment off
  *   checksName          check-run name; '' turns the check off
  *   logExcerpt          false keeps log lines out of GitHub (status and check)
  */
@@ -37,6 +49,7 @@ def start(Map args = [:]) {
             junit              : ((args.junit ?: '') as String).trim(),
             statusContext      : _opt(args, 'statusContext', 'jenkins/report'),
             statusCredentialsId: _opt(args, 'statusCredentialsId', 'gh-token'),
+            prComment          : _opt(args, 'prComment', 'failure'),
             checksName         : _opt(args, 'checksName', 'Jenkins report'),
             logExcerpt         : args.containsKey('logExcerpt') ? (args.logExcerpt as boolean) : true,
             stages             : [],
@@ -111,6 +124,15 @@ def finish(Map args) {
                 echo(problem ? "ci report: commit status not posted: ${problem}" : "ci report: ${report.statusContext} -> ${repo}@${data.commit}")
             } else {
                 echo "ci report: commit status skipped, repo '${repo}' / commit '${data.commit}' unknown"
+            }
+        }
+
+        if (report.prComment && report.statusCredentialsId && env.CHANGE_ID) {
+            if (repo) {
+                boolean create = report.prComment == 'always' || result == 'FAILURE' || result == 'UNSTABLE'
+                echo "ci report: PR comment ${_upsertPrComment(report.statusCredentialsId as String, repo, env.CHANGE_ID as String, CiReport.comment(data), create)}"
+            } else {
+                echo "ci report: PR comment skipped, repo unknown"
             }
         }
 
@@ -222,42 +244,102 @@ Map _testSummary() {
     return [total: action.totalCount as int, failed: action.failCount as int, skipped: action.skipCount as int, failures: failures]
 }
 
-/**
- * POST /repos/{repo}/statuses/{sha} from the controller with the token half of a
- * username/password credential. Returns null on success, else what went wrong.
- * The token is never echoed.
- */
+/** POST /repos/{repo}/statuses/{sha}. Returns null on success, else what went wrong. */
 @NonCPS
 String _postStatus(String credentialsId, String repo, String sha, String state, String context, String description, String targetUrl) {
-    def creds = com.cloudbees.plugins.credentials.CredentialsProvider.findCredentialById(
-            credentialsId,
-            com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials,
-            currentBuild.rawBuild)
-    if (creds == null) {
-        return "credential ${credentialsId} not found"
-    }
     Map payload = [state: state, context: context, description: description]
     if (targetUrl) {
         payload.target_url = targetUrl
     }
-    def conn = hudson.ProxyConfiguration.open(new URL("https://api.github.com/repos/${repo}/statuses/${sha}"))
-    conn.setRequestMethod('POST')
-    conn.setConnectTimeout(10000)
-    conn.setReadTimeout(20000)
-    conn.setDoOutput(true)
-    conn.setRequestProperty('Authorization', "Bearer ${creds.password.plainText}".toString())
-    conn.setRequestProperty('Accept', 'application/vnd.github+json')
-    conn.setRequestProperty('X-GitHub-Api-Version', '2022-11-28')
-    conn.setRequestProperty('Content-Type', 'application/json; charset=utf-8')
-    conn.outputStream.withWriter('UTF-8') { it << JsonOutput.toJson(payload) }
-    int code = conn.responseCode
+    return _problem(_githubApi(credentialsId, 'POST', "/repos/${repo}/statuses/${sha}".toString(), payload))
+}
+
+/**
+ * Rewrites the PR's report comment (found by CiReport.COMMENT_MARKER), or posts
+ * a new one when create is true. Returns what happened, for the console.
+ */
+@NonCPS
+String _upsertPrComment(String credentialsId, String repo, String number, String body, boolean create) {
+    Long existing = null
+    for (int page = 1; page <= 10; page++) {
+        Map r = _githubApi(credentialsId, 'GET', "/repos/${repo}/issues/${number}/comments?per_page=100&page=${page}".toString(), null)
+        String problem = _problem(r)
+        if (problem) {
+            return "not posted, comments not read: ${problem}".toString()
+        }
+        def list = new JsonSlurper().parseText((r.body ?: '[]') as String)
+        if (!(list instanceof List) || list.isEmpty()) {
+            break
+        }
+        for (Object c : list) {
+            if (((c.body ?: '') as String).contains(CiReport.COMMENT_MARKER)) {
+                existing = c.id as Long
+            }
+        }
+        if (list.size() < 100) {
+            break
+        }
+    }
+    if (existing != null) {
+        String problem = _problem(_githubApi(credentialsId, 'PATCH', "/repos/${repo}/issues/comments/${existing}".toString(), [body: body]))
+        return problem ? "not updated: ${problem}".toString() : "updated (${existing})".toString()
+    }
+    if (!create) {
+        return 'not needed (green build, no earlier report)'
+    }
+    Map r = _githubApi(credentialsId, 'POST', "/repos/${repo}/issues/${number}/comments".toString(), [body: body])
+    String problem = _problem(r)
+    return problem ? "not posted: ${problem}".toString() : 'created'
+}
+
+@NonCPS
+String _problem(Map r) {
+    if (r.error) {
+        return r.error as String
+    }
+    int code = (r.code ?: 0) as int
     if (code >= 200 && code < 300) {
         return null
     }
-    String body = ''
+    return "GitHub answered ${code} ${CiReport.shorten(((r.body ?: '') as String).replaceAll(/\s+/, ' '), 200)}".toString()
+}
+
+/**
+ * One GitHub REST call from the controller with the token half of a
+ * username/password credential: [code, body] or [error]. The token is never
+ * echoed. java.net.http because HttpURLConnection cannot send PATCH.
+ */
+@NonCPS
+Map _githubApi(String credentialsId, String method, String path, Object payload) {
     try {
-        body = conn.errorStream?.getText('UTF-8') ?: ''
-    } catch (ignored) {
+        def creds = com.cloudbees.plugins.credentials.CredentialsProvider.findCredentialById(
+                credentialsId,
+                com.cloudbees.plugins.credentials.common.StandardUsernamePasswordCredentials,
+                currentBuild.rawBuild)
+        if (creds == null) {
+            return [error: "credential ${credentialsId} not found".toString()]
+        }
+        def builder
+        try {
+            builder = hudson.ProxyConfiguration.newHttpClientBuilder()
+        } catch (Throwable ignored) {
+            builder = HttpClient.newBuilder()
+        }
+        HttpClient client = builder.connectTimeout(Duration.ofSeconds(10)).build()
+        def request = HttpRequest.newBuilder(URI.create("https://api.github.com${path}".toString()))
+                .timeout(Duration.ofSeconds(20))
+                .header('Authorization', "Bearer ${creds.password.plainText}".toString())
+                .header('Accept', 'application/vnd.github+json')
+                .header('X-GitHub-Api-Version', '2022-11-28')
+        if (payload != null) {
+            request.header('Content-Type', 'application/json; charset=utf-8')
+            request.method(method, HttpRequest.BodyPublishers.ofString(JsonOutput.toJson(payload), StandardCharsets.UTF_8))
+        } else {
+            request.method(method, HttpRequest.BodyPublishers.noBody())
+        }
+        HttpResponse<String> response = client.send(request.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+        return [code: response.statusCode(), body: response.body() ?: '']
+    } catch (Throwable e) {
+        return [error: "${method} ${path.replaceAll(/\?.*/, '')}: ${e.class.simpleName} ${e.message ?: ''}".toString().trim()]
     }
-    return "GitHub answered ${code} ${CiReport.shorten(body.replaceAll(/\s+/, ' '), 200)}".toString()
 }
