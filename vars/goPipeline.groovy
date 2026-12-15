@@ -48,10 +48,16 @@ def call(Map config) {
             goCacheClaim: ((config.get('goCacheClaim', '') ?: '') as String).trim(),
     ) {
 
+            // Failure reason, log excerpt and go test results on the GitHub commit (vars/ciReport.groovy).
+            def report = ciReport.start(project: PROJECT_NAME, junit: 'test-results/**/*.xml')
+            def caught = null
+
             def runStage = { String stageName, Closure body ->
                 currentStageName = stageName
-                stage(stageName) {
-                    body()
+                ciReport.track(report, stageName) {
+                    stage(stageName) {
+                        body()
+                    }
                 }
             }
 
@@ -95,7 +101,15 @@ def call(Map config) {
 
                             if go test -list '.*' ./... 2>/dev/null | grep -q .; then
                                 echo "✓ Tests detected — running go test"
-                                go test -race -count=1 ./...
+                                # gotestsum runs the same go test and also writes JUnit XML for
+                                # the CI report; without it the tests still run, just unreported.
+                                mkdir -p test-results
+                                if GOBIN=/tmp/ci-bin go install gotest.tools/gotestsum@v1.12.0; then
+                                    /tmp/ci-bin/gotestsum --format standard-quiet --junitfile test-results/go-test.xml -- -race -count=1 ./...
+                                else
+                                    echo "gotestsum unavailable — running go test without a JUnit report"
+                                    go test -race -count=1 ./...
+                                fi
                             else
                                 echo "⚠️  No Go tests found — skipping go test"
                             fi
@@ -181,6 +195,7 @@ def call(Map config) {
                 }
 
             } catch (err) {
+                caught = err
                 currentBuild.result = 'FAILURE'
                 _maybeSendCiFailureWebhook(
                         projectName: PROJECT_NAME,
@@ -198,6 +213,14 @@ def call(Map config) {
                         commitSha: _safeGitValue("git rev-parse HEAD"),
                 )
                 throw err
+            } finally {
+                ciReport.finish(
+                        report: report,
+                        error: caught,
+                        failedStage: currentStageName,
+                        commitAuthor: commitAuthor,
+                        commitMessage: commitMessage,
+                )
             }
     }
 }

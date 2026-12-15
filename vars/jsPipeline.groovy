@@ -49,10 +49,16 @@ def call(Map config) {
             imageBuilder: IMAGE_BUILDER,
     ) {
 
+            // Failure reason, log excerpt and test results on the GitHub commit (vars/ciReport.groovy).
+            def report = ciReport.start(project: PROJECT_NAME, junit: 'test-results/**/*.xml')
+            def caught = null
+
             def runStage = { String stageName, Closure body ->
                 currentStageName = stageName
-                stage(stageName) {
-                    body()
+                ciReport.track(report, stageName) {
+                    stage(stageName) {
+                        body()
+                    }
                 }
             }
 
@@ -183,14 +189,31 @@ def call(Map config) {
 
                                 run_pm() {
                                   script_name="$1"
+                                  shift
                                   if [ -f yarn.lock ]; then
-                                    yarn run "$script_name"
+                                    yarn run "$script_name" "$@"
                                   elif [ -f pnpm-lock.yaml ]; then
-                                    pnpm run "$script_name"
+                                    pnpm run "$script_name" "$@"
+                                  elif [ "$#" -gt 0 ]; then
+                                    npm run "$script_name" -- "$@"
                                   else
                                     npm run "$script_name"
                                   fi
                                 }
+
+                                # JUnit XML for the Tests check and the report (vars/ciReport.groovy).
+                                mkdir -p test-results
+                                junit_args() {
+                                  echo "--reporter=default --reporter=junit --outputFile.junit=test-results/$1.xml"
+                                }
+                                # The test script gets the junit reporter only when it is a single
+                                # vitest call; a chained or non-vitest script runs untouched.
+                                test_script=$(node -e "const p=require('./package.json'); process.stdout.write((p.scripts && p.scripts.test) || '')")
+                                unit_junit=""
+                                case "$test_script" in
+                                  *'&&'*|*';'*|*'|'*) ;;
+                                  vitest|vitest\\ *) unit_junit=$(junit_args unit) ;;
+                                esac
 
                                 typecheck_done=0
                                 if has_script typecheck; then
@@ -226,21 +249,21 @@ def call(Map config) {
 
                                 if [ -f tests/integration/uiApiCrud.real.test.ts ]; then
                                   real_ran=1
-                                  REAL_API_TESTS=1 npx vitest run tests/integration/uiApiCrud.real.test.ts || real_failed=1
+                                  REAL_API_TESTS=1 npx vitest run tests/integration/uiApiCrud.real.test.ts $(junit_args real-uiApiCrud) || real_failed=1
                                 fi
 
                                 if [ -f tests/integration/generatedApiCrud.real.test.ts ]; then
                                   real_ran=1
-                                  REAL_API_TESTS=1 npx vitest run tests/integration/generatedApiCrud.real.test.ts || real_failed=1
+                                  REAL_API_TESTS=1 npx vitest run tests/integration/generatedApiCrud.real.test.ts $(junit_args real-generatedApiCrud) || real_failed=1
                                 fi
 
                                 if [ -f tests/integration/generatedApiCoverage.real.test.ts ]; then
                                   real_ran=1
-                                  REAL_API_TESTS=1 npx vitest run tests/integration/generatedApiCoverage.real.test.ts || real_failed=1
+                                  REAL_API_TESTS=1 npx vitest run tests/integration/generatedApiCoverage.real.test.ts $(junit_args real-generatedApiCoverage) || real_failed=1
                                 fi
 
                                 if has_script test; then
-                                  REAL_API_TESTS=0 run_pm test || unit_failed=1
+                                  REAL_API_TESTS=0 run_pm test $unit_junit || unit_failed=1
                                 else
                                   echo "No test script — skip unit tests"
                                 fi
@@ -413,6 +436,7 @@ def call(Map config) {
                 // ────────────────────────────────────────────────────────────
 
             } catch (err) {
+                caught = err
                 currentBuild.result = 'FAILURE'
                 _maybeSendCiFailureWebhook(
                         projectName: PROJECT_NAME,
@@ -430,6 +454,14 @@ def call(Map config) {
                         commitSha: _safeGitValue("git rev-parse HEAD"),
                 )
                 throw err
+            } finally {
+                ciReport.finish(
+                        report: report,
+                        error: caught,
+                        failedStage: currentStageName,
+                        commitAuthor: commitAuthor,
+                        commitMessage: commitMessage,
+                )
             }
         }
     }
