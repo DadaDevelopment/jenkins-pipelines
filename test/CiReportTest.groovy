@@ -154,6 +154,20 @@ check('success text has no log section', !CiReport.text(ok).contains('#### Ош�
 check('conclusions', CiReport.checksConclusion('ABORTED') == 'CANCELED' && CiReport.checksConclusion('SUCCESS') == 'SUCCESS',
         CiReport.checksConclusion('ABORTED'))
 
+// ── long TypeScript lines, no duplicate log ─────────────────────────────────
+String tsType = "'{ AcceptInviteIn: { token: string; password: string; confirm_password: string; phone_number: string; first_name: string; last_name: string; email?: string | null | undefined; }; AcceptInviteOut: { ...; }; ... 457 more ...; }'"
+List<String> tsLog = ["${ts}[Pipeline] { (Typecheck)", "${ts}+ yarn run typecheck"] +
+        (1..30).collect { "${ts}src/api/endpoints/eventMeeting.ts(${it},39): error TS2339: Property 'Out${it}' does not exist on type ${tsType}.".toString() } +
+        ["${ts}error Command failed with exit code 2.", "${ts}info Visit https://yarnpkg.com/en/docs/cli/run for documentation about this command.", "${ts}script returned exit code 2", "${ts}[Pipeline] }"]
+String tsText = CiReport.text([result: 'FAILURE', failedStage: 'Typecheck', logLines: tsLog.collect { it.toString() }, buildUrl: 'https://j/'])
+List<String> tsFenced = tsText.readLines().findAll { it.startsWith('src/') }
+check('long error lines are cut to LINE_MAX', tsFenced && tsFenced.every { it.length() <= CiReport.LINE_MAX } && tsFenced[0].contains("Property 'Out1' does not exist"), tsFenced.take(1).toString())
+check('each error line is listed once', tsText.count("Property 'Out2' does not exist") == 1, tsText)
+String tsTail = tsText.contains('#### Конец лога') ? tsText.substring(tsText.indexOf('#### Конец лога')) : ''
+check('log tail keeps the command and drops listed errors', tsTail.contains('без строк с ошибками') && tsTail.contains('+ yarn run typecheck') && !tsTail.contains('TS2339'), tsTail)
+String noHl = CiReport.text([result: 'FAILURE', failedStage: 'Build', logLines: ["${ts}[Pipeline] { (Build)", "${ts}+ make", "${ts}Killed", "${ts}[Pipeline] }"].collect { it.toString() }])
+check('without recognised errors the tail is the whole story', noHl.contains('#### Конец лога этапа «Build»\n') && noHl.contains('Killed'), noHl)
+
 // ── PR comment ───────────────────────────────────────────────────────────────
 String cm = CiReport.comment(testsFailed)
 check('comment starts with the marker', cm.startsWith(CiReport.COMMENT_MARKER + '\n'), cm.take(60))

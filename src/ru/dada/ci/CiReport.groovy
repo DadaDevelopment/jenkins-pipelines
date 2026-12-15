@@ -34,7 +34,8 @@ class CiReport implements Serializable {
     static final int CHECK_TITLE_MAX = 200
     static final int HIGHLIGHT_LINES = 25
     static final int TAIL_LINES = 20
-    static final int LINE_MAX = 400
+    /** A log line on GitHub; TypeScript repeats a whole type after the error, the start is what matters. */
+    static final int LINE_MAX = 160
     static final int FAILED_TESTS_LISTED = 15
     static final int TEST_MESSAGE_MAX = 500
     /** Log tail scanned when the failed stage cannot be located. */
@@ -138,10 +139,7 @@ class CiReport implements Serializable {
         List<String> out = []
         Set<String> seen = new LinkedHashSet<String>()
         for (String l : (segment ?: [])) {
-            if (isPipelineNoise(l) || l.startsWith('+ ')) {
-                continue
-            }
-            if (!(l =~ ERROR_PATTERN) || (l =~ ZERO_COUNT_PATTERN) || (l.trim() ==~ STEP_EPILOGUE_PATTERN)) {
+            if (!isErrorLine(l)) {
                 continue
             }
             String s = shorten(redact(l.trim()), LINE_MAX)
@@ -152,12 +150,23 @@ class CiReport implements Serializable {
         return out.size() > max ? new ArrayList<String>(out.subList(0, max)) + ["… ещё ${out.size() - max} строк с ошибками".toString()] : out
     }
 
-    /** Last lines of the stage, shell trace included: shows the command that died. */
     @NonCPS
-    static List<String> tail(List<String> segment, int max = TAIL_LINES) {
+    static boolean isErrorLine(String l) {
+        if (isPipelineNoise(l) || l.startsWith('+ ')) {
+            return false
+        }
+        return (l =~ ERROR_PATTERN) && !(l =~ ZERO_COUNT_PATTERN) && !(l.trim() ==~ STEP_EPILOGUE_PATTERN)
+    }
+
+    /**
+     * Last lines of the stage, shell trace included: shows the command that died.
+     * withoutErrors drops the error lines, which the report already lists.
+     */
+    @NonCPS
+    static List<String> tail(List<String> segment, int max = TAIL_LINES, boolean withoutErrors = false) {
         List<String> kept = []
         for (String l : (segment ?: [])) {
-            if (!isPipelineNoise(l)) {
+            if (!isPipelineNoise(l) && !(withoutErrors && isErrorLine(l))) {
                 kept.add(shorten(redact(l), LINE_MAX))
             }
         }
@@ -328,9 +337,9 @@ class CiReport implements Serializable {
                 md << "#### Ошибки${r.failedStage ? " этапа «${r.failedStage}»" : ''}\n\n"
                 md << fence(hl)
             }
-            List<String> tl = tail(segment)
+            List<String> tl = tail(segment, TAIL_LINES, !hl.isEmpty())
             if (tl) {
-                md << "#### Конец лога${r.failedStage ? " этапа «${r.failedStage}»" : ''}\n\n"
+                md << "#### Конец лога${r.failedStage ? " этапа «${r.failedStage}»" : ''}${hl ? ', без строк с ошибками' : ''}\n\n"
                 md << fence(tl)
             }
         }
