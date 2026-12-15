@@ -154,6 +154,17 @@ check('success text has no log section', !CiReport.text(ok).contains('#### Ош�
 check('conclusions', CiReport.checksConclusion('ABORTED') == 'CANCELED' && CiReport.checksConclusion('SUCCESS') == 'SUCCESS',
         CiReport.checksConclusion('ABORTED'))
 
+// ── PR comment ───────────────────────────────────────────────────────────────
+String cm = CiReport.comment(testsFailed)
+check('comment starts with the marker', cm.startsWith(CiReport.COMMENT_MARKER + '\n'), cm.take(60))
+check('comment has summary and details', cm.contains('| Этап |') && cm.contains('#### Ошибки этапа') && cm.contains('auth › rejects bad token'), cm)
+check('comment is labelled as the Jenkins report', cm.contains('Отчёт Jenkins'), cm)
+check('comment never leaks the token', !cm.contains('ghp_abc') && !cm.contains('s3cretPass'), cm)
+String okComment = CiReport.comment(ok)
+check('green comment has no error section', okComment.startsWith(CiReport.COMMENT_MARKER) && !okComment.contains('#### Ошибки'), okComment)
+String huge = CiReport.comment([result: 'FAILURE', tests: [total: 1, failed: 1, failures: [[name: 'x' * 70000, message: 'y' * 70000]]]])
+check('huge comment fits GitHub and keeps marker and footer', huge.length() <= CiReport.COMMENT_MAX && huge.startsWith(CiReport.COMMENT_MARKER) && huge.contains('Отчёт Jenkins'), "length ${huge.length()}")
+
 // ── helpers ──────────────────────────────────────────────────────────────────
 [
         'https://github.com/DadaDevelopment/react.profi-ru.git'        : 'DadaDevelopment/react.profi-ru',
